@@ -1,0 +1,155 @@
+# Sélecteur et cinématique de la V7 du RASA 11.
+import sys
+from pathlib import Path
+
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+
+document = App.ActiveDocument
+if document is None or document.getObject("FinsDeCourse1") is None or not document.FileName:
+    raise RuntimeError("Ouvrir RASA11-V7-Assemble.FCStd ou RASA11-V7-Un-secteur.FCStd avant la macro.")
+
+root = Path(document.FileName).resolve().parent
+if str(root) not in sys.path:
+    sys.path.insert(0, str(root))
+import generer_v7 as mechanism
+
+
+class SelecteurFiltres(QtWidgets.QDialog):
+    def __init__(self, doc):
+        super().__init__(Gui.getMainWindow())
+        self.setWindowTitle("RASA 11 V7 — Choisir un filtre")
+        self.setMinimumWidth(390)
+        self.document_name = doc.Name
+        self.indices = [i for i in range(4) if doc.getObject(f"FinsDeCourse{i+1}")]
+        self.angles = {i: doc.getObject(f"Secteur{i+1}").AngleVolet for i in self.indices}
+        self.selected = next((i for i in self.indices if self.angles[i] < mechanism.PARK), 0)
+        self.pending = []
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(36)
+        self.timer.timeout.connect(self.tick)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        choices = QtWidgets.QHBoxLayout()
+        layout.addLayout(choices)
+        self.filter_buttons = QtWidgets.QButtonGroup(self)
+        for i in self.indices:
+            button = QtWidgets.QPushButton(f"Filtre {i+1}")
+            button.setCheckable(True)
+            button.setChecked(i == self.selected)
+            button.clicked.connect(lambda _, index=i: self.select(index))
+            self.filter_buttons.addButton(button, i)
+            choices.addWidget(button)
+
+        self.status = QtWidgets.QLabel()
+        layout.addWidget(self.status)
+        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider.setRange(0, mechanism.PARK)
+        self.slider.setValue(self.angles[self.selected])
+        self.slider.setToolTip("Angle du volet sélectionné, de 0° engagé à 99° rangé.")
+        self.slider.valueChanged.connect(self.scrub)
+        layout.addWidget(self.slider)
+        actions = QtWidgets.QHBoxLayout()
+        layout.addLayout(actions)
+        self.engage = QtWidgets.QPushButton("Engager")
+        self.park = QtWidgets.QPushButton("Tout ranger")
+        self.engage.clicked.connect(lambda _: self.select(self.selected))
+        self.park.clicked.connect(lambda _: self.move_all_to_park())
+        actions.addWidget(self.engage)
+        actions.addWidget(self.park)
+        display = QtWidgets.QHBoxLayout()
+        layout.addLayout(display)
+        cover = QtWidgets.QCheckBox("Afficher la coque")
+        cover.toggled.connect(lambda visible: self.set_visibility(("Coque1","Coque2"),visible))
+        display.addWidget(cover)
+        rays = QtWidgets.QCheckBox("Afficher le faisceau")
+        rays.toggled.connect(lambda visible: self.set_visibility(("Faisceau",),visible))
+        display.addWidget(rays)
+        self.set_visibility(("Coque1","Coque2","Faisceau"),False)
+        self.refresh(self.selected)
+
+    def set_visibility(self, names, visible):
+        if self.alive():
+            doc=App.getDocument(self.document_name)
+            for name in names:
+                obj=doc.getObject(name)
+                if obj:
+                    obj.ViewObject.Visibility=visible
+
+    def alive(self):
+        if self.document_name not in App.listDocuments():
+            self.timer.stop()
+            self.close()
+            return False
+        return True
+
+    def apply(self, index, angle):
+        if not self.alive():
+            return
+        doc = App.getDocument(self.document_name)
+        for name, shape in mechanism.moving_geometry(angle).items():
+            doc.getObject(f"{name}_{index}").Shape = mechanism.sector(shape,index)
+        doc.getObject(f"Secteur{index+1}").AngleVolet = angle
+        doc.recompute()
+        self.angles[index] = angle
+        self.refresh(index)
+
+    def refresh(self, moving):
+        if moving == self.selected:
+            blocked = self.slider.blockSignals(True)
+            self.slider.setValue(self.angles[moving])
+            self.slider.blockSignals(blocked)
+        angle = self.angles[moving]
+        a, b = mechanism.switches.contact_state(angle)
+        contact = "poussoir engagé" if a else "poussoir rangé" if b else "poussoirs relâchés"
+        self.status.setText(f"Filtre {moving+1} · {angle}° · {contact} (simulé)")
+
+    def scrub(self, angle):
+        if not self.timer.isActive():
+            self.apply(self.selected,angle)
+
+    def select(self, index):
+        self.selected = index
+        self.filter_buttons.button(index).setChecked(True)
+        self.pending = [(i,mechanism.PARK) for i in self.indices
+                        if i!=index and self.angles[i]!=mechanism.PARK]
+        self.pending.append((index,0))
+        self.start()
+
+    def move_all_to_park(self):
+        self.pending = [(i,mechanism.PARK) for i in self.indices if self.angles[i]!=mechanism.PARK]
+        self.start()
+
+    def start(self):
+        for widget in [*self.filter_buttons.buttons(), self.slider, self.engage, self.park]:
+            widget.setEnabled(False)
+        self.timer.start()
+
+    def tick(self):
+        if not self.alive():
+            return
+        while self.pending and self.angles[self.pending[0][0]] == self.pending[0][1]:
+            self.pending.pop(0)
+        if not self.pending:
+            self.timer.stop()
+            for widget in [*self.filter_buttons.buttons(), self.slider, self.engage, self.park]:
+                widget.setEnabled(True)
+            self.refresh(self.selected)
+            return
+        index, end = self.pending[0]
+        angle = self.angles[index]
+        step = min(4, abs(end-angle))
+        self.apply(index, angle+step if end>angle else angle-step)
+
+    def closeEvent(self, event):
+        self.timer.stop()
+        super().closeEvent(event)
+
+
+previous = getattr(Gui,"rasa11_v7_selector",None)
+if previous is not None:
+    previous.close()
+window = SelecteurFiltres(document)
+Gui.rasa11_v7_selector = window
+window.show()
